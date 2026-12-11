@@ -7,7 +7,9 @@
 #include <net/dsa.h>
 #include <net/pkt_cls.h>
 
+#include <linux/hashtable.h>
 #include <linux/soc/realtek/otto_table.h>
+#include <linux/xarray.h>
 
 #include "otto_l2.h"
 #include "otto_lag.h"
@@ -88,7 +90,7 @@ struct otto_dsa_qdisc_stats {
 	u64 drops;
 };
 
-struct rtldsa_tbf {
+struct otto_dsa_tbf {
 	u32 handle;
 	u64 rate_bytes_ps;
 	u32 burst;
@@ -97,7 +99,7 @@ struct rtldsa_tbf {
 	struct otto_dsa_qdisc_stats stats;
 };
 
-struct rtldsa_red {
+struct otto_dsa_red {
 	u32 handle;
 	struct tc_red_qopt_offload_params params;
 	bool child;
@@ -105,15 +107,21 @@ struct rtldsa_red {
 	struct otto_dsa_qdisc_stats stats;
 };
 
-struct rtldsa_ets {
+struct otto_dsa_ets {
 	u32 handle;
 	u16 children;
 	bool offloadable;
 	bool offloaded;
 	u8 weights[MAX_PRIOS];
 	struct otto_dsa_qdisc_stats stats;
-	struct rtldsa_tbf queue_tbf[MAX_PRIOS];
-	struct rtldsa_red queue_red[MAX_PRIOS];
+	struct otto_dsa_tbf queue_tbf[MAX_PRIOS];
+	struct otto_dsa_red queue_red[MAX_PRIOS];
+};
+
+struct otto_dsa_red_cfg {
+	u16 min;
+	u16 max;
+	u16 rate;
 };
 
 struct otto_dsa_queue {
@@ -122,7 +130,9 @@ struct otto_dsa_queue {
 	u8 ets_weight;
 };
 
-struct rtldsa_port {
+struct psample_group;
+
+struct otto_dsa_port {
 	bool enable:1;
 	bool phy:1;
 	bool isolated:1;
@@ -131,24 +141,35 @@ struct rtldsa_port {
 	bool vlan_filtering:1;
 	unsigned long rate_police_egress;
 	unsigned long rate_police_ingress;
+	unsigned long sample_cookie;
+	struct psample_group __rcu *sample_group;
+	u32 sample_rate;
+	u32 sample_trunc;
+	u8 sample_user_cookie[TC_COOKIE_MAX_SIZE];
+	u8 sample_user_cookie_len;
+	u16 pie_rules;
+	u8 ingress_mirrors;
 	u32 ets_handle;
 	u16 ets_children;
 	bool ets_offloadable;
 	bool ets_offloaded;
 	struct otto_dsa_qdisc_stats ets_stats;
-	struct rtldsa_tbf tbf;
-	struct rtldsa_tbf queue_tbf[MAX_PRIOS];
-	struct rtldsa_red red;
-	struct rtldsa_red red_prev;
-	struct rtldsa_red queue_red[MAX_PRIOS];
-	struct rtldsa_red queue_red_prev[MAX_PRIOS];
-	struct rtldsa_ets ets_prev;
-	u32 red_cfg[MAX_PRIOS];
+	struct otto_dsa_tbf tbf;
+	struct otto_dsa_tbf tbf_prev;
+	struct otto_dsa_tbf queue_tbf[MAX_PRIOS];
+	struct otto_dsa_tbf queue_tbf_prev[MAX_PRIOS];
+	struct otto_dsa_red red;
+	struct otto_dsa_red red_prev;
+	struct otto_dsa_red queue_red[MAX_PRIOS];
+	struct otto_dsa_red queue_red_prev[MAX_PRIOS];
+	struct otto_dsa_ets ets_prev;
+	struct otto_dsa_red_cfg red_cfg[MAX_PRIOS];
 	struct otto_dsa_queue queues[MAX_PRIOS];
 	unsigned long cached_flags;
 	u64 pm;
 	u16 pvid;
 	bool eee_enabled;
+	bool eee_tx_lpi;
 	bool has_pcs;
 	bool inband;
 	int led_set;
@@ -163,15 +184,6 @@ enum l2_entry_type {
 	L2_MULTICAST = 2,
 	IP4_MULTICAST = 3,
 	IP6_MULTICAST = 4,
-};
-
-/* What keeps one L2 unicast hash table entry alive. Only the hash table is
- * covered: the CAM is a table of its own with its own numbering, and a next
- * hop never lands there, so nothing shares a CAM entry.
- */
-struct rtldsa_l2_uc {
-	bool fdb_ref:1;		/* written by an fdb handler */
-	u16 l3_refcount:15;	/* routes forwarding through it */
 };
 
 struct otto_l2_entry {
@@ -371,7 +383,7 @@ struct pie_rule {
 	bool bypass_ibc_sc;	/* Bypass Ingress Bandwidth Control and Storm Control */
 };
 
-struct rtldsa_config {
+struct otto_dsa_cfg {
 	const struct dsa_switch_ops *switch_ops;
 	const struct phylink_mac_ops *phylink_mac_ops;
 	int stat_port_rst;
@@ -420,9 +432,10 @@ struct rtldsa_config {
 	u8 port_ignore;
 	u8 l2_bucket_size;
 	u16 n_mst;
-	u32 fib_entries;
 	enum otto_table_id l2_uc_tbl;
 	enum otto_table_id l2_cam_tbl;
+	/* An L3 next hop can name a CAM entry by its L2 index */
+	bool l2_cam_nexthop;
 	int trk_ctrl;
 	int trk_hash_ctrl;
 	int pri_sel_port_pri;
@@ -442,12 +455,19 @@ struct rtldsa_config {
 				   int pvid);
 	void (*vlan_port_keep_tag_set)(struct otto_dsa_priv *priv, int port, bool keep_outer,
 				       bool keep_inner);
-	int (*fast_age)(struct otto_dsa_priv *priv, int port, int vid);
 	void (*vlan_set_igr_filter)(struct otto_dsa_priv *priv, int port, enum igr_filter state);
 	void (*vlan_set_egr_filter)(struct otto_dsa_priv *priv, int port, enum egr_filter state);
-	void (*enable_learning)(struct otto_dsa_priv *priv, int port, bool enable);
-	void (*set_l2_new_sa_trap)(struct otto_dsa_priv *priv, int port, bool trap);
+	void (*l2_enable_learning)(struct otto_dsa_priv *priv, int port, bool enable);
+	int (*l2_fast_age)(struct otto_dsa_priv *priv, int port, int vid);
+	u64 (*l2_read_cam)(int idx, struct otto_l2_entry *e);
+	u64 (*l2_read_entry_using_hash)(u32 hash, u32 position, struct otto_l2_entry *e);
+	u64 (*l2_read_mcast_pmask)(int idx);
+	void (*l2_set_port_new_sa_trap)(struct otto_dsa_priv *priv, int port, bool trap);
 	void (*l2_set_uc_lm_act)(struct otto_dsa_priv *priv, int port, u32 action);
+	void (*l2_write_cam)(int idx, struct otto_l2_entry *e);
+	void (*l2_write_entry_using_hash)(struct otto_dsa_priv *priv, u32 hash, u32 pos,
+					struct otto_l2_entry *e);
+	void (*l2_write_mcast_pmask)(int idx, u64 portmask);
 	void (*enable_flood)(struct otto_dsa_priv *priv, int port, bool enable);
 	void (*enable_mcast_flood)(struct otto_dsa_priv *priv, int port, bool enable);
 	void (*enable_bcast_flood)(struct otto_dsa_priv *priv, int port, bool enable);
@@ -456,6 +476,7 @@ struct rtldsa_config {
 	void (*stp_set)(struct otto_dsa_priv *priv, u16 msti, int port, int state);
 	int mac_link_sts;
 	struct rtldsa_mac_force_mode_cfg mac_force_mode;
+	u32 mac_force_mode_eee_mask;
 	int  (*mac_force_mode_ctrl)(int port);
 	int  (*mac_port_ctrl)(int port);
 	int (*mac_link_state_source_set)(struct otto_dsa_priv *priv,
@@ -496,28 +517,22 @@ struct rtldsa_config {
 	 * register.
 	 */
 	int max_frame;
+	int (*mirror_get_config)(struct otto_mirror_config *config, int group, int port);
 
 	int  (*l2_port_new_salrn)(int port);
 	int (*set_ageing_time)(struct otto_dsa_priv *priv, unsigned long msec);
-	int (*get_mirror_config)(struct otto_mirror_config *config, int group, int port);
 	int (*port_rate_police_add)(struct dsa_switch *ds, int port,
 				    const struct flow_action_entry *act, bool ingress);
 	int (*port_rate_police_del)(struct dsa_switch *ds, int port, struct flow_cls_offload *cls,
 				    bool ingress);
 	void (*print_matrix)(struct otto_dsa_priv *priv);
-	u64 (*read_l2_entry_using_hash)(u32 hash, u32 position, struct otto_l2_entry *e);
-	void (*write_l2_entry_using_hash)(struct otto_dsa_priv *priv, u32 hash, u32 pos,
-					struct otto_l2_entry *e);
-	u64 (*read_cam)(int idx, struct otto_l2_entry *e);
-	void (*write_cam)(int idx, struct otto_l2_entry *e);
 	int rma_bpdu_fld_pmask;
 	int spcl_trap_eapol_ctrl;
-	void (*init_eee)(struct otto_dsa_priv *priv, bool enable);
-	void (*set_mac_eee)(struct otto_dsa_priv *priv, int port, bool enable);
+	/* EEE operations are called with reg_mutex held */
+	void (*mac_init_eee)(struct otto_dsa_priv *priv, bool enable);
+	void (*mac_set_eee)(struct otto_dsa_priv *priv, int port, bool enable);
 	u64 (*l2_hash_seed)(u64 mac, u32 vid);
 	u32 (*l2_hash_key)(struct otto_dsa_priv *priv, u64 seed);
-	u64 (*read_mcast_pmask)(int idx);
-	void (*write_mcast_pmask)(int idx, u64 portmask);
 	u32 vlan_port_aft;
 	void (*vlan_fwd_on_inner)(struct otto_dsa_priv *priv, int port, bool is_set);
 	void (*vlan_qinq_setup)(struct otto_dsa_priv *priv);
@@ -543,6 +558,7 @@ struct rtldsa_config {
 	int (*tc_egress_shaper_set)(struct otto_dsa_priv *priv, int port, int queue,
 				    u64 rate_bytes_ps, u32 burst);
 	u32 tc_max_burst;
+	int sflow_ctrl;
 	void (*qos_init)(struct otto_dsa_priv *priv);
 	int (*trk_mbr_ctr)(int group);
 	void (*lag_switch_init)(struct otto_dsa_priv *priv);
@@ -570,7 +586,7 @@ struct otto_dsa_priv {
 	struct dsa_switch *ds;
 	struct device *dev;
 	u16 family_id;
-	struct rtldsa_port ports[57];
+	struct otto_dsa_port ports[57];
 	struct regmap *map;
 	struct mutex reg_mutex;		/* Mutex for individual register manipulations */
 	struct mutex pie_mutex;		/* Mutex for Packet Inspection Engine */
@@ -579,10 +595,9 @@ struct otto_dsa_priv {
 	bool link_state_irq_requested;
 	int mirror_group_ports[4];
 	int mirror_group_flower[4];	/* flower rules mirroring through each group */
-	const struct rtldsa_config *r;
+	const struct otto_dsa_cfg *r;
 	struct otto_l3_ctrl *l3_ctrl;
 	u64 irq_mask;
-	struct dentry *dbgfs_dir;
 	struct dentry *stats_dbgfs_dir;
 
 	/** @lags_port_members: Port (bit) is part of a specific LAG */
@@ -609,7 +624,7 @@ struct otto_dsa_priv {
 	u64 red_ports;
 
 	/** @red_cfg: RED setting of each queue, shared by all ports in @red_ports */
-	u32 red_cfg[MAX_PRIOS];
+	struct otto_dsa_red_cfg red_cfg[MAX_PRIOS];
 
 	/** @drops_ports: Port (bit) has the drop counters of its queues polled */
 	u64 drops_ports;
@@ -635,7 +650,13 @@ struct otto_dsa_priv {
 	 */
 	struct mutex counters_lock;
 
-	struct rtldsa_l2_uc *l2_uc_map;
+	/* What keeps the L2 entries, by L2 index and by key, see otto_fdb.c */
+	struct xarray l2_holds;
+	DECLARE_HASHTABLE(l2_hold_keys, 10);
+	u64 l2_hold_gen;
+	/* L2 indices below l2_hash_rows name hash table rows, the rest CAM rows */
+	int l2_hash_rows;
+	int l2_rows;
 
 	/**
 	 * @msts: MSTI to HW MST slot allocations. index 0 is for HW slot 1 because CIST is
@@ -650,6 +671,7 @@ struct fdb_update_work {
 	u64 macs[];
 };
 
+int otto_dsa_fast_age(struct otto_dsa_priv *priv, int port, int vid);
 void rtldsa_port_fast_age(struct dsa_switch *ds, int port);
 int rtl83xx_port_is_under(const struct net_device *dev, struct otto_dsa_priv *priv);
 
@@ -667,15 +689,12 @@ void rtl9300_dump_debug(struct otto_dsa_priv *priv);
 extern const struct dsa_switch_ops rtldsa_83xx_switch_ops;
 extern const struct dsa_switch_ops rtldsa_93xx_switch_ops;
 
-extern const struct rtldsa_config rtldsa_838x_cfg;
-extern const struct rtldsa_config rtldsa_839x_cfg;
-extern const struct rtldsa_config rtldsa_930x_cfg;
-extern const struct rtldsa_config rtldsa_931x_cfg;
+extern const struct otto_dsa_cfg otto_dsa_838x_cfg;
+extern const struct otto_dsa_cfg otto_dsa_839x_cfg;
+extern const struct otto_dsa_cfg otto_dsa_930x_cfg;
+extern const struct otto_dsa_cfg otto_dsa_931x_cfg;
 
 /* TODO actually from arch/mips/rtl838x/prom.c */
 extern struct rtl83xx_soc_info soc_info;
-
-void rtl838x_dbgfs_init(struct otto_dsa_priv *priv);
-void rtl930x_dbgfs_init(struct otto_dsa_priv *priv);
 
 #endif /* _OTTO_DSA_H */
